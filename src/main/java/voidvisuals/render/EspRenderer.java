@@ -2,10 +2,11 @@ package voidvisuals.render;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gl.VertexBuffer;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.render.BufferBuilder;
+import net.minecraft.client.render.BufferRenderer;
 import net.minecraft.client.render.Camera;
-import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.GameRenderer;
 import net.minecraft.client.render.Tessellator;
 import net.minecraft.client.render.VertexFormat;
@@ -15,14 +16,14 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.player.PlayerEntity;
 import net.minecraft.util.math.Box;
-import org.joml.Matrix4f;
-import org.joml.Vector4f;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.chunk.WorldChunk;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import voidvisuals.config.VisualsConfig;
 
 /**
- * Главный рендерер ESP. Вызывается из WorldRenderEvents.AFTER_ENTITIES.
+ * Главный рендерер ESP (Fabric, MC 1.21.11).
  * Все примитивы рисуются с отключённой проверкой глубины, поэтому видно сквозь стены.
  */
 public final class EspRenderer {
@@ -37,7 +38,7 @@ public final class EspRenderer {
 
         // 1. Сущности (игроки / мобы / предметы)
         for (Entity e : mc.world.getEntities()) {
-            if (e == mc.player || e.isInvisible()) continue;
+            if (e == mc.player || e.isHidden()) continue;
             if (!(e instanceof LivingEntity) && !(e instanceof net.minecraft.entity.ItemEntity)) continue;
 
             double dist = cam.distanceTo(e.getPos());
@@ -55,7 +56,7 @@ public final class EspRenderer {
                 color = cfg.mobColor;
             }
 
-            Box box = e.getBoundingBox();
+            Box box = interpolatedBox(e, tickDelta);
             drawBox(matrices, cam, box, color, cfg.espBoxes, cfg.espFilled);
 
             if (cfg.espTracers) {
@@ -81,6 +82,8 @@ public final class EspRenderer {
         Camera cam = mc.gameRenderer.getCamera();
         Vec3d camPos = cam.getPos();
 
+        Matrix4f projMat = ctx.getMatrices().peek().getPositionMatrix();
+
         for (Entity e : mc.world.getEntities()) {
             if (e == mc.player) continue;
             boolean player = e instanceof PlayerEntity;
@@ -88,9 +91,8 @@ public final class EspRenderer {
             if (player && !cfg.playerEsp) continue;
             if (camPos.distanceTo(e.getPos()) > cfg.maxEntityDistance) continue;
 
-            Vec3d above = new Vec3d(e.getX() + e.getWidth() / 2,
-                    e.getY() + e.getHeight() + 0.5, e.getZ());
-            int[] screen = worldToScreen(ctx, camPos, above);
+            Vec3d above = new Vec3d(e.getX(), e.getY() + e.getHeight() + 0.5, e.getZ());
+            int[] screen = worldToScreen(ctx, camPos, above, projMat);
             if (screen == null) continue;
 
             String name = e.getName().getString();
@@ -100,12 +102,24 @@ public final class EspRenderer {
                 name = "§c" + String.format("%.1f♥", le.getHealth());
             }
             if (!name.isEmpty()) {
-                ctx.drawTextWithShadow(mc.textRenderer, name, screen[0] - 4, screen[1], 0xFFFFFFFF);
+                int w = mc.textRenderer.getWidth(name);
+                ctx.drawTextWithShadow(mc.textRenderer, name, screen[0] - w / 2, screen[1], 0xFFFFFFFF);
             }
         }
     }
 
     // ==================== внутреннее ====================
+
+    /** Плавная (интерполированная) позиция бокса сущности — как у самого клиента. */
+    private static Box interpolatedBox(Entity e, float tickDelta) {
+        Vec3d prev = e.getPrevPos();
+        Vec3d cur = e.getPos();
+        double x = prev.x + (cur.x - prev.x) * tickDelta;
+        double y = prev.y + (cur.y - prev.y) * tickDelta;
+        double z = prev.z + (cur.z - prev.z) * tickDelta;
+        double hw = e.getWidth() / 2.0;
+        return new Box(x - hw, y, z - hw, x + hw, y + e.getHeight(), z + hw);
+    }
 
     private static void renderChests(MatrixStack matrices, MinecraftClient mc, Vec3d cam, VisualsConfig cfg) {
         int px = (int) Math.floor(mc.player.getX());
@@ -124,7 +138,7 @@ public final class EspRenderer {
 
                     boolean opened = cfg.highlightOpened
                             && be instanceof net.minecraft.block.entity.ChestBlockEntity chest
-                            && chest.getAnimationProgress(mc.getTickDelta()) > 0.05f;
+                            && chest.getAnimationProgress(mc.getRenderTickCounter().getTickDelta(true)) > 0.05f;
                     int color = opened ? cfg.openedChestColor : cfg.chestColor;
 
                     Box b = new Box(be.getPos());
@@ -152,6 +166,7 @@ public final class EspRenderer {
 
     /** Каркас куба (12 рёбер) + опциональная полупрозрачная заливка. Координаты бокса — мировые. */
     private static void drawBox(MatrixStack stack, Vec3d cam, Box box, int rgb, boolean outline, boolean filled) {
+        if (!outline && !filled) return;
         stack.push();
         stack.translate(-cam.x, -cam.y, -cam.z);
         Matrix4f mat = stack.peek().getPositionMatrix();
@@ -171,12 +186,12 @@ public final class EspRenderer {
         if (filled) {
             b.begin(VertexFormat.DrawMode.TRIANGLES, VertexFormats.POSITION_COLOR);
             fillBox(b, mat, box, r, g, bl, 0.25f);
-            t.draw();
+            draw(t);
         }
         if (outline) {
             b.begin(VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.POSITION_COLOR);
             boxEdges(b, mat, box, r, g, bl, 1f);
-            t.draw();
+            draw(t);
         }
 
         RenderSystem.depthMask(true);
@@ -186,7 +201,7 @@ public final class EspRenderer {
     }
 
     private static void drawTracer(MatrixStack m, Vec3d cam, Entity e, float tickDelta, int rgb) {
-        Vec3d target = e.getLerpedPos(tickDelta).subtract(cam);
+        Vec3d target = lerpPos(e, tickDelta).subtract(cam);
 
         RenderSystem.enableBlend();
         RenderSystem.disableDepthTest();
@@ -195,14 +210,36 @@ public final class EspRenderer {
         BufferBuilder b = t.getBuffer();
         b.begin(VertexFormat.DrawMode.DEBUG_LINES, VertexFormats.POSITION_COLOR);
         float r = ((rgb >> 16) & 0xFF) / 255f, g = ((rgb >> 8) & 0xFF) / 255f, bl = (rgb & 0xFF) / 255f;
-        b.vertex(m.peek().getPositionMatrix(), 0, 0, 0).color(r, g, bl, 1f).next();
-        b.vertex(m.peek().getPositionMatrix(), (float) target.x, (float) target.y, (float) target.z).color(r, g, bl, 1f).next();
-        t.draw();
+        Matrix4f mat = m.peek().getPositionMatrix();
+        b.vertex(mat, 0, 0, 0).color(r, g, bl, 1f).next();
+        b.vertex(mat, (float) target.x, (float) target.y, (float) target.z).color(r, g, bl, 1f).next();
+        draw(t);
         RenderSystem.enableDepthTest();
         RenderSystem.disableBlend();
     }
 
-    private static void boxEdges(BufferBuilder b, org.joml.Matrix4f mat, Box box,
+    private static Vec3d lerpPos(Entity e, float tickDelta) {
+        Vec3d prev = e.getPrevPos();
+        Vec3d cur = e.getPos();
+        return new Vec3d(
+                prev.x + (cur.x - prev.x) * tickDelta,
+                prev.y + (cur.y - prev.y) * tickDelta,
+                prev.z + (cur.z - prev.z) * tickDelta);
+    }
+
+    /** Совместимость: в новых версиях Tessellator.draw() удалён — буфер рисуется напрямую. */
+    private static void draw(Tessellator t) {
+        try {
+            t.getClass().getMethod("draw").invoke(t);
+        } catch (ReflectiveOperationException ex) {
+            VertexBuffer buf = t.getBuffer().end();
+            buf.bind();
+            buf.draw(RenderSystem.getModelViewMatrix(), GameRenderer.getPositionColorProgram());
+            VertexBuffer.unbind();
+        }
+    }
+
+    private static void boxEdges(BufferBuilder b, Matrix4f mat, Box box,
                                  float r, float g, float bl, float a) {
         float x1 = (float) box.minX, x2 = (float) box.maxX;
         float y1 = (float) box.minY, y2 = (float) box.maxY;
@@ -224,14 +261,14 @@ public final class EspRenderer {
         edge(b, mat, x1, y1, z2, x1, y2, z2, r, g, bl, a);
     }
 
-    private static void edge(BufferBuilder b, org.joml.Matrix4f m,
+    private static void edge(BufferBuilder b, Matrix4f m,
                              float x1, float y1, float z1, float x2, float y2, float z2,
                              float r, float g, float bl, float a) {
         b.vertex(m, x1, y1, z1).color(r, g, bl, a).next();
         b.vertex(m, x2, y2, z2).color(r, g, bl, a).next();
     }
 
-    private static void fillBox(BufferBuilder b, org.joml.Matrix4f m, Box box,
+    private static void fillBox(BufferBuilder b, Matrix4f m, Box box,
                                 float r, float g, float bl, float a) {
         float x1 = (float) box.minX, x2 = (float) box.maxX;
         float y1 = (float) box.minY, y2 = (float) box.maxY;
@@ -245,7 +282,7 @@ public final class EspRenderer {
         quad(b, m, x1, y1, z2, x2, y1, z2, x2, y1, z1, x1, y1, z1, r, g, bl, a); // -Y
     }
 
-    private static void quad(BufferBuilder b, org.joml.Matrix4f m,
+    private static void quad(BufferBuilder b, Matrix4f m,
                              float x1, float y1, float z1, float x2, float y2, float z2,
                              float x3, float y3, float z3, float x4, float y4, float z4,
                              float r, float g, float bl, float a) {
@@ -258,10 +295,9 @@ public final class EspRenderer {
     }
 
     /** Перевод мировой координаты в экранные пиксели; null — если точка вне экрана / позади камеры. */
-    private static int[] worldToScreen(DrawContext ctx, Vec3d camPos, Vec3d world) {
+    private static int[] worldToScreen(DrawContext ctx, Vec3d camPos, Vec3d world, Matrix4f projMat) {
         MinecraftClient mc = MinecraftClient.getInstance();
         Camera cam = mc.gameRenderer.getCamera();
-        Matrix4f projMat = mc.gameRenderer.getBasicProjectionMatrix(mc.getTickDelta());
         Vec3d rel = world.subtract(camPos);
         // перевод относительно камеры (поворот) и проекция
         Vector4f v = new Vector4f((float) rel.x, (float) rel.y, (float) rel.z, 1f);

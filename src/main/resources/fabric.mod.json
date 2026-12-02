@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "void-visuals",
+  "version": "${version}",
+  "name": "Void Visuals",
+  "description": "ESP-визуалы: подсветка игроков, мобов, сундуков и руд сквозь стены. Чат-команда: /visuals.",
+  "authors": ["Void"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["voidvisuals.VoidVisualsClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "~1.20.1",
+    "java": ">=17",
+    "fabric-api": "*"
+  }
+}
